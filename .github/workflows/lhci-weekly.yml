@@ -1,6 +1,6 @@
 # Weekly LHCI cron — runs each site's own Lighthouse assertions against its
-# live prod URL and opens a regression issue when the same site fails two
-# weeks in a row.
+# live prod URL and tracks a regression in one issue after two failures
+# in a row. A passing run closes the issue.
 #
 # Manual run: `gh workflow run lhci-weekly.yml -R HerrEmil/perf-config`
 #
@@ -35,6 +35,10 @@ on:
 permissions:
   contents: write
   issues: write
+
+concurrency:
+  group: lhci-weekly
+  cancel-in-progress: false
 
 jobs:
   lhci:
@@ -194,12 +198,18 @@ jobs:
           fi
 
           prev_streak=0
+          last_run_id=""
           if [ -f "$state_file" ]; then
             prev_streak=$(jq -r '.fail_streak // 0' "$state_file")
+            last_run_id=$(jq -r '.last_run_id // ""' "$state_file")
           fi
 
           if [ "$STATUS" = "fail" ]; then
-            new_streak=$((prev_streak + 1))
+            if [ "$last_run_id" = "$RUN_ID" ] && [ "$prev_streak" -gt 0 ]; then
+              new_streak="$prev_streak"
+            else
+              new_streak=$((prev_streak + 1))
+            fi
           else
             new_streak=0
           fi
@@ -227,40 +237,70 @@ jobs:
             git push origin lhci-state || git push -u origin HEAD:lhci-state
           fi
 
-      - name: Open regression issue
-        if: steps.streak.outputs.flag == 'true'
+      - name: Sync the site's regression issue
+        if: steps.lhci.outcome == 'success' || steps.streak.outputs.flag == 'true'
+        uses: actions/github-script@v9
         env:
-          ISSUE_TOKEN: ${{ secrets.HERREMIL_ISSUE_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_REPO: ${{ secrets.HERREMIL_ISSUE_TOKEN && matrix.site.repo || github.repository }}
           SITE_KEY: ${{ matrix.site.key }}
           SITE_URL: ${{ matrix.site.url }}
           SITE_REPO: ${{ matrix.site.repo }}
+          STATUS: ${{ steps.lhci.outcome }}
           STREAK: ${{ steps.streak.outputs.fail_streak }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          title="[perf-regression] ${SITE_KEY} (${SITE_URL}) — ${STREAK} consecutive LHCI failures"
-          body=$(cat <<MD
-          Weekly LHCI run failed for **${SITE_URL}** for the **${STREAK}th** consecutive week.
+        with:
+          github-token: ${{ secrets.HERREMIL_ISSUE_TOKEN || github.token }}
+          script: |
+            const { ISSUE_REPO, SITE_KEY, SITE_URL, SITE_REPO, STATUS, STREAK, RUN_URL } = process.env;
+            const [owner, repo] = ISSUE_REPO.split('/');
+            const target = { owner, repo };
+            const titlePrefix = `[perf-regression] ${SITE_KEY} (`;
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              ...target, state: 'open', per_page: 100,
+            });
+            const alerts = issues
+              .filter(issue => !issue.pull_request && issue.title.startsWith(titlePrefix))
+              .sort((a, b) => a.number - b.number);
 
-          - Thresholds: site's own \`lighthouserc.json\` (same bar as the on-PR perf gate), evaluated against the live URL with 3-run median.
-          - Run: ${RUN_URL}
-          - Source: \`HerrEmil/perf-config/.github/workflows/lhci-weekly.yml\`
+            if (STATUS === 'success') {
+              for (const alert of alerts) {
+                await github.rest.issues.update({
+                  ...target, issue_number: alert.number, state: 'closed', state_reason: 'completed',
+                  body: [alert.body, `Recovered in [this Lighthouse run](${RUN_URL}).`]
+                    .filter(Boolean).join('\n\n'),
+                });
+              }
+              return;
+            }
 
-          To clear: investigate the live-URL regression vs the site's own bar, ship a fix, and the next green weekly run resets the streak. To suppress for a single week, run \`gh workflow run lhci-weekly.yml -R HerrEmil/perf-config -f reset_state=true\` after triaging.
-          MD
-          )
+            const { existsSync, readFileSync } = require('node:fs');
+            const report = '.lighthouseci/assertion-results.json';
+            const results = existsSync(report) ? JSON.parse(readFileSync(report, 'utf8')) : [];
+            const failedChecks = [...new Set(results
+              .filter(result => result.level === 'error' && result.passed === false)
+              .map(result => [result.auditId, result.auditProperty].filter(Boolean).join('.')))];
+            const title = `${titlePrefix}${SITE_URL})`;
+            const body = [
+              `Lighthouse CI failed for **${STREAK}** consecutive runs on ${SITE_URL}.`,
+              `- Repository: ${SITE_REPO}`,
+              `- [Latest Lighthouse run](${RUN_URL})`,
+              '',
+              '### Latest failure',
+              ...(failedChecks.length
+                ? failedChecks.map(check => '- `' + check + '`')
+                : ['See the run logs for the failure details.']),
+            ].join('\n');
 
-          if [ -n "${ISSUE_TOKEN:-}" ]; then
-            echo "Creating issue in $SITE_REPO via PAT"
-            GH_TOKEN="$ISSUE_TOKEN" gh issue create \
-              --repo "$SITE_REPO" \
-              --title "$title" \
-              --body  "$body"
-          else
-            echo "HERREMIL_ISSUE_TOKEN not set — falling back to in-repo issue on perf-config"
-            gh issue create \
-              --repo "${{ github.repository }}" \
-              --title "$title" \
-              --body  "$body (target repo: \`$SITE_REPO\`)"
-          fi
+            const [primary, ...duplicates] = alerts;
+            if (primary) {
+              await github.rest.issues.update({ ...target, issue_number: primary.number, title, body });
+              for (const duplicate of duplicates) {
+                await github.rest.issues.update({
+                  ...target, issue_number: duplicate.number, state: 'closed', state_reason: 'duplicate',
+                  duplicate_issue_id: primary.id,
+                  headers: { 'X-GitHub-Api-Version': '2026-03-10' },
+                });
+              }
+            } else {
+              await github.rest.issues.create({ ...target, title, body });
+            }
