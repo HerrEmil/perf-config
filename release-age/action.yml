@@ -1,0 +1,46 @@
+name: Seven-day package check
+description: Check publication dates before locked installs and filter new resolutions
+inputs:
+  check-locks:
+    description: Also audit all tracked lockfiles without running an install
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Require seven days since publication
+      shell: bash
+      env:
+        CHECK_LOCKS: ${{ inputs.check-locks }}
+      run: |
+        cd "$GITHUB_WORKSPACE"
+        if [[ "$CHECK_LOCKS" == true ]]; then
+          node "$GITHUB_ACTION_PATH/check.mjs"
+        fi
+        for tool in npm npx pnpm yarn; do
+          test -x "$GITHUB_ACTION_PATH/bin/$tool"
+        done
+        echo "$GITHUB_ACTION_PATH/bin" >> "$GITHUB_PATH"
+        {
+          echo "npm_config_before=$(date -u -d '7 days ago' +%FT%TZ)"
+          echo "PIP_UPLOADED_PRIOR_TO=P7D"
+          if [[ -n "${URGENT_SECURITY_FIXES:-}" ]]; then
+            printf 'URGENT_SECURITY_FIXES=%s\n' "$(printf '%s' "$URGENT_SECURITY_FIXES" | tr '\r\n' ' ')"
+          fi
+        } >> "$GITHUB_ENV"
+    - name: Verify that install commands use the release check
+      shell: bash
+      run: |
+        for tool in npm npx pnpm yarn; do
+          test "$(command -v "$tool")" = "$GITHUB_ACTION_PATH/bin/$tool"
+        done
+    - name: Resolve PyPI requirements with a seven-day cutoff
+      if: inputs.check-locks == 'true' && hashFiles('**/requirements*.txt') != ''
+      shell: bash
+      run: |
+        cd "$GITHUB_WORKSPACE"
+        python3 -m venv "$RUNNER_TEMP/age-check"
+        python="$RUNNER_TEMP/age-check/bin/python"
+        "$python" -m pip install --no-deps --no-index 'https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/pip-26.3.1-py3-none-any.whl#sha256=5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb'
+        git ls-files -z -- ':(glob)**/requirements*.txt' | while IFS= read -r -d '' file; do
+          "$python" -m pip install --dry-run --ignore-installed --only-binary=:all: --uploaded-prior-to P7D -r "$file"
+        done

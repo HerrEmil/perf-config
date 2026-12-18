@@ -1,0 +1,10 @@
+#!/bin/bash
+set -eu
+bin=$(cd "$(dirname "$0")" && pwd)
+# Resolve the real command (including nvm) without losing the guard for
+# package managers launched from scripts.
+tool=${0##*/}
+search=":${PATH}:"
+search=${search//":$bin:"/:}
+real=$(PATH="${search:1:${#search}-2}" command -v "$tool")
+exec node "$bin/../local.mjs" "$real" "$@"
