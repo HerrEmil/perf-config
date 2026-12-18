@@ -67,9 +67,7 @@ jobs:
           path: .perf-config
           ref: ${{ inputs.perf_config_ref }}
 
-      # Node is required by LHCI and the lint steps even when the site itself
-      # has no package.json — we still install via npx in those steps. Cache is
-      # only enabled when there's a package manager to cache for.
+      # LHCI and lint still need Node on sites without a package.json.
       - name: Setup Node.js (cached)
         if: inputs.package_manager != 'none'
         uses: actions/setup-node@v4
@@ -82,6 +80,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ inputs.node_version }}
+
+      # Check the calling site's lockfiles before any install. The action also
+      # sets npm_config_before for tools resolved outside the site below.
+      - name: Check package release dates
+        if: github.event.repository.private
+        uses: HerrEmil/perf-config/release-age@39ce6e4895705f4566c469086aea7d6c925ed09d
+        env:
+          URGENT_SECURITY_FIXES: ${{ vars.URGENT_SECURITY_FIXES }}
 
       # Install dependencies using the site's chosen package manager.
       - name: Install (yarn)
@@ -125,63 +131,57 @@ jobs:
         run: |
           case "${{ inputs.package_manager }}" in
             yarn) yarn size-limit ;;
-            npm)  npm exec -- size-limit ;;
+            npm)  node_modules/.bin/size-limit ;;
             pnpm) pnpm exec size-limit ;;
             *)    echo "Unknown package_manager: ${{ inputs.package_manager }}" >&2; exit 1 ;;
           esac
 
-      # Per-site Lighthouse override lives at ./lighthouserc.json (repo root) if
-      # present; otherwise fall back to the shared .perf-config/lighthouserc.json.
-      # The per-site config is responsible for setting `staticDistDir` to the
-      # right relative path.
+      # A fresh prefix keeps npx's cache and the site's lockfile out of tool
+      # resolution. html-validate 11 requires Node 22. Keep the 9.x pin for Node 20.
+      - name: Install audit tools
+        env:
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+        run: |
+          tools=$(mktemp -d)
+          options=(--prefix "$tools" --no-save --no-audit --no-fund)
+          if [[ "$PRIVATE_REPO" == true ]]; then
+            options+=(--before="${npm_config_before:?missing release cutoff}")
+          fi
+          npm install "${options[@]}" @lhci/cli html-validate@9.7.1 stylelint stylelint-config-standard
+          echo "PERF_TOOLS=$tools" >> "$GITHUB_ENV"
+
       - name: Lighthouse CI
         run: |
-          if [ -f "lighthouserc.json" ]; then
-            npx --yes @lhci/cli@latest autorun --config=lighthouserc.json
-          else
-            npx --yes @lhci/cli@latest autorun --config=.perf-config/lighthouserc.json
-          fi
+          config=lighthouserc.json
+          if [[ ! -f "$config" ]]; then config=".perf-config/$config"; fi
+          "$PERF_TOOLS/node_modules/.bin/lhci" autorun --config="$config"
 
       # HTML lint. Per-site config wins (`.htmlvalidate.json` / `html-validate.config.*`
       # at repo root); otherwise the shared `.perf-config/html-validate.config.json` is used.
       # Errors fail the build — sites can extend the shared config to soften specific rules.
-      # Pinned and installed outside the project: unpinned `npx html-validate` crashed npm 10
-      # ("reading 'edgesOut'") on Node 20, and 11.x requires Node >= 22.
       - name: HTML perf-lint
-        env:
-          HTML_VALIDATE_VERSION: "9.7.1"
         run: |
-          mkdir -p /tmp/html-validate-runner
-          (cd /tmp/html-validate-runner && npm init -y >/dev/null 2>&1 && npm install --no-save --no-audit --no-fund "html-validate@${HTML_VALIDATE_VERSION}")
-          HTML_VALIDATE=/tmp/html-validate-runner/node_modules/.bin/html-validate
-          if ls .htmlvalidate.json html-validate.config.json html-validate.config.js html-validate.config.cjs html-validate.config.mjs 2>/dev/null | grep -q .; then
-            "$HTML_VALIDATE" "${{ inputs.site_dir }}/**/*.html"
-          else
-            "$HTML_VALIDATE" --config=.perf-config/html-validate.config.json "${{ inputs.site_dir }}/**/*.html"
-          fi
+          config=(--config=.perf-config/html-validate.config.json)
+          for file in .htmlvalidate.json html-validate.config.{json,js,cjs,mjs}; do
+            if [[ -f "$file" ]]; then config=(); break; fi
+          done
+          "$PERF_TOOLS/node_modules/.bin/html-validate" "${config[@]}" "${{ inputs.site_dir }}/**/*.html"
 
       # CSS lint. Per-site config wins (`.stylelintrc*` / `stylelint.config.*`);
       # otherwise the shared `.perf-config/.stylelintrc.json` is used. The shared
       # config `extends` `stylelint-config-standard`, which only resolves when
-      # both packages live in the same node_modules tree. `npx -p A -p B` uses
-      # separate npx caches and breaks that resolution, so we install both into
-      # a tmp dir and invoke the binary directly.
+      # both packages live in the same node_modules tree.
       # `--allow-empty-input` prevents stylelint's NoFilesFoundError on sites
       # that have no CSS files (e.g. all CSS inlined). Real lint errors still fail.
       - name: CSS perf-lint
         run: |
-          if ls .stylelintrc .stylelintrc.json .stylelintrc.js .stylelintrc.cjs .stylelintrc.mjs .stylelintrc.yaml .stylelintrc.yml stylelint.config.js stylelint.config.cjs stylelint.config.mjs 2>/dev/null | grep -q .; then
-            npx --yes stylelint --allow-empty-input "${{ inputs.site_dir }}/**/*.css"
-          else
-            # `--config-basedir` tells stylelint where to resolve `extends`
-            # from — must point at the tree where stylelint-config-standard is
-            # installed (otherwise it looks next to the config file in
-            # .perf-config/, where the package isn't installed).
-            mkdir -p /tmp/stylelint-runner
-            (cd /tmp/stylelint-runner && npm init -y >/dev/null 2>&1 && npm install --no-save --no-audit --no-fund stylelint stylelint-config-standard)
-            /tmp/stylelint-runner/node_modules/.bin/stylelint \
-              --config="$(pwd)/.perf-config/.stylelintrc.json" \
-              --config-basedir=/tmp/stylelint-runner \
-              --allow-empty-input \
-              "${{ inputs.site_dir }}/**/*.css"
-          fi
+          stylelint="$PERF_TOOLS/node_modules/.bin/stylelint"
+          config=(--config="$PWD/.perf-config/.stylelintrc.json" --config-basedir="$PERF_TOOLS")
+          for file in .stylelintrc .stylelintrc.{json,js,cjs,mjs,yaml,yml} stylelint.config.{js,cjs,mjs}; do
+            if [[ -f "$file" ]]; then
+              config=()
+              if [[ -x node_modules/.bin/stylelint ]]; then stylelint=node_modules/.bin/stylelint; fi
+              break
+            fi
+          done
+          "$stylelint" "${config[@]}" --allow-empty-input "${{ inputs.site_dir }}/**/*.css"

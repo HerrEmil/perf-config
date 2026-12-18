@@ -156,10 +156,19 @@ jobs:
           echo "--- effective LHCI config ---"
           cat /tmp/lhci-weekly.json
 
+      # This job audits live URLs without checking out the sites. Resolve the
+      # shared tool and all its dependencies from a clean tree each week.
+      - name: Install Lighthouse CI
+        run: |
+          tools=$(mktemp -d)
+          npm install --prefix "$tools" --no-save --no-audit --no-fund \
+            --before="$(date -u -d '7 days ago' +%FT%TZ)" @lhci/cli
+          echo "LHCI=$tools/node_modules/.bin/lhci" >> "$GITHUB_ENV"
+
       - name: Run LHCI (per-site thresholds, live URL)
         id: lhci
         continue-on-error: true
-        run: npx --yes @lhci/cli@latest autorun --config=/tmp/lhci-weekly.json
+        run: '"$LHCI" autorun --config=/tmp/lhci-weekly.json'
 
       - name: Checkout state branch
         uses: actions/checkout@v4
