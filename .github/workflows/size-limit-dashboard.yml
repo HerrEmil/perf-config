@@ -25,8 +25,8 @@ jobs:
         site:
           - { key: cv,                repo: "HerrEmil/cv",                pkg: "yarn", build: "yarn build",  has_size: true  }
           - { key: herremil-com,      repo: "HerrEmil/HerrEmil.com",      pkg: "yarn", build: "yarn build",  has_size: true  }
-          - { key: gameland,          repo: "HerrEmil/GameLand",          pkg: "yarn", build: "yarn build",  has_size: true  }
-          - { key: legendaryjourney,  repo: "HerrEmil/LegendaryJourney",  pkg: "yarn", build: "yarn build",  has_size: true  }
+          - { key: gameland,          repo: "HerrEmil/GameLand",          pkg: "npm",  build: "npm run build", has_size: true  }
+          - { key: legendaryjourney,  repo: "HerrEmil/LegendaryJourney",  pkg: "npm",  build: "npm run build", has_size: true  }
           - { key: sandpiper,         repo: "HerrEmil/Sandpiper",         pkg: "yarn", build: "yarn build",  has_size: true  }
           - { key: chess,             repo: "HerrEmil/Chess",             pkg: "yarn", build: "yarn build",  has_size: true  }
     steps:
