@@ -93,7 +93,7 @@ Tags are cut on every release:
 # from any site dir, with perf-config cloned as a sibling
 bash ../perf-config/tools/asset-guard.sh dist
 node ../perf-config/tools/hash-assets.mjs dist
-npx lhci autorun --config=lighthouserc.json
+npx --yes @lhci/cli autorun --config=lighthouserc.json
 ```
 
 ## Threshold updates
