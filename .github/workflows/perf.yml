@@ -151,10 +151,46 @@ jobs:
           echo "PERF_TOOLS=$tools" >> "$GITHUB_ENV"
 
       - name: Lighthouse CI
+        env:
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+          SITE_DIR: ${{ inputs.site_dir }}
         run: |
           config=lighthouserc.json
-          if [[ ! -f "$config" ]]; then config=".perf-config/$config"; fi
-          "$PERF_TOOLS/node_modules/.bin/lhci" autorun --config="$config"
+          collect=()
+          if [[ ! -f "$config" ]]; then
+            config=".perf-config/$config"
+            collect+=(--staticDistDir="$SITE_DIR")
+          fi
+          lhci="$PERF_TOOLS/node_modules/.bin/lhci"
+          # Only short-circuit the standard three-run, optimistic assertions.
+          if [[ "$PRIVATE_REPO" != true ]] || ! jq -e '
+            .ci.collect.numberOfRuns == 3 and .ci.collect.staticDistDir and
+            .ci.assert.assertions and
+            ([.ci.assert | .. | objects | .aggregationMethod? // "optimistic"] | all(. == "optimistic"))
+          ' "$config" >/dev/null; then
+            exec "$lhci" autorun --config="$config"
+          fi
+
+          "$lhci" healthcheck --config="$config" --fatal
+          "$lhci" collect --config="$config" "${collect[@]}" --numberOfRuns=1
+          status=0
+          if ! "$lhci" assert --config="$config"; then
+            # Retry a missed budget, never a broken tool or configuration.
+            jq -e 'any(.[]; .level == "error" and .passed == false)' .lighthouseci/assertion-results.json >/dev/null
+            echo "Checking the same budgets with two more measurements per page."
+            "$lhci" collect --config="$config" "${collect[@]}" --numberOfRuns=2 --additive
+            # LHCI groups by final URL, but each static server gets a new port.
+            # Normalize only the assertion copies. Keep raw reports for upload.
+            reports=$(mktemp -d)
+            for file in .lighthouseci/lhr-*.json; do
+              jq '.finalUrl |= sub("^http://localhost:[0-9]+"; "http://localhost")' "$file" > "$reports/${file##*/}"
+            done
+            "$lhci" assert --config="$config" --lhr="$reports" || status=$?
+          fi
+          if jq -e '.ci.upload' "$config" >/dev/null; then
+            "$lhci" upload --config="$config" || echo "::warning::Lighthouse report upload failed"
+          fi
+          exit "$status"
 
       # HTML lint. Per-site config wins (`.htmlvalidate.json` / `html-validate.config.*`
       # at repo root); otherwise the shared `.perf-config/html-validate.config.json` is used.
