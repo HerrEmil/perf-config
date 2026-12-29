@@ -151,7 +151,7 @@ jobs:
               echo "::warning ::skipping $site — sl.json is not valid JSON"
               continue
             fi
-            jq -c --arg ts "$ts" '.[] | {ts: $ts, name: .name, size: .size, limit: (.sizeLimit // null), passed: (.passed // null)}' "$f" \
+            jq -c --arg ts "$ts" '.[] | {ts: $ts, name, size, limit: .sizeLimit, passed}' "$f" \
               >> "history/sites/${site}.ndjson"
             echo "appended $(jq length "$f") row(s) for $site"
           done

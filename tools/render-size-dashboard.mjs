@@ -37,7 +37,7 @@ const sites = existsSync(historyDir)
 
 const fmtKB = (b) => `${(b / 1024).toFixed(1)} KB`;
 
-function sparkline(points, { width = 200, height = 40, limit } = {}) {
+function sparkline(points, { width = 200, height = 40, limit, color } = {}) {
   if (points.length === 0) return "";
   const xs = points.map((_, i) => i);
   const ys = points.map((p) => p.size);
@@ -49,13 +49,11 @@ function sparkline(points, { width = 200, height = 40, limit } = {}) {
   const limitLine = limit
     ? `<line x1="0" y1="${sy(limit).toFixed(1)}" x2="${width}" y2="${sy(limit).toFixed(1)}" stroke="#c00" stroke-dasharray="3,3" stroke-width="1"/>`
     : "";
-  const last = points[points.length - 1];
-  const lastColor = last.passed === false ? "#c00" : "#0a0";
   return `
     <svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="size history sparkline">
       ${limitLine}
       <path d="${path}" fill="none" stroke="#333" stroke-width="1.5"/>
-      <circle cx="${sx(xs.length - 1).toFixed(1)}" cy="${sy(ys[ys.length - 1]).toFixed(1)}" r="2.5" fill="${lastColor}"/>
+      <circle cx="${sx(xs.length - 1).toFixed(1)}" cy="${sy(ys[ys.length - 1]).toFixed(1)}" r="2.5" fill="${color}"/>
     </svg>`;
 }
 
@@ -77,14 +75,17 @@ function siteSection(site) {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([metric, points]) => {
       const last = points[points.length - 1];
-      const status = last.passed === false ? "FAIL" : "ok";
-      const statusColor = last.passed === false ? "#c00" : "#0a0";
+      // Older history stored false as null. Recover the verdict when measured.
+      const passed = last.passed ?? (Number.isFinite(last.limit) && Number.isFinite(last.size)
+        ? last.size <= last.limit : null);
+      const status = passed === null ? "—" : passed ? "ok" : "FAIL";
+      const statusColor = passed === null ? "#666" : passed ? "#0a0" : "#c00";
       return `
         <tr>
           <td>${metric}</td>
-          <td>${sparkline(points, { limit: last.limit })}</td>
+          <td>${sparkline(points, { limit: last.limit, color: statusColor })}</td>
           <td style="text-align:right">${fmtKB(last.size)}</td>
-          <td style="text-align:right; color:#666">${last.limit ? fmtKB(last.limit) : "—"}</td>
+          <td style="text-align:right; color:#666">${last.limit != null ? fmtKB(last.limit) : "—"}</td>
           <td style="text-align:right; color:${statusColor}; font-weight:bold">${status}</td>
           <td style="text-align:right; color:#666">${points.length}</td>
         </tr>`;
